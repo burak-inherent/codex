@@ -66,6 +66,7 @@ pub use provider::resolve_api_provider;
 pub use usage_endpoint::read_provider_usage;
 
 pub use request_preparation::prepare_provider_request;
+pub use request_setup::HttpClientCache;
 pub use request_setup::ResolvedProviderRequest;
 pub use request_setup::request_auth_owner;
 pub use request_setup::resolve_request;

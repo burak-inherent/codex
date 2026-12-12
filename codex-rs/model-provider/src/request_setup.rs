@@ -13,7 +13,9 @@ use codex_api::ReqwestTransport;
 use codex_api::SharedAuthProvider;
 use codex_features::RuntimeAuthMode;
 use codex_http_client::ClientRouteClass;
+use codex_http_client::HttpClient;
 use codex_http_client::HttpClientFactory;
+use codex_http_client::OutboundProxyPolicy;
 use codex_login::AuthManager;
 use codex_login::AuthOwner;
 use codex_login::CodexAuth;
@@ -25,6 +27,8 @@ use codex_protocol::error::Result;
 use codex_runtime_agent_instance::RuntimeAuth;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 /// Select auth for inference and discovery, letting rotating credentials finish saving
 /// if the requesting operation is cancelled.
@@ -110,8 +114,63 @@ pub struct ResolvedProviderRequest {
     pub http_client_factory: HttpClientFactory,
 }
 
+/// Keeps the last HTTP client built by [`ResolvedProviderRequest::http_transport_with_cache`].
+///
+/// Building a client loads and parses every trusted root certificate, and a new client also
+/// opens a new connection, so callers that send many requests keep one cache for their lifetime.
+#[derive(Debug, Default)]
+pub struct HttpClientCache(Mutex<Option<CachedHttpClient>>);
+
+#[derive(Debug)]
+struct CachedHttpClient {
+    factory: HttpClientFactory,
+    request_url: String,
+    redirect_policy: ClientRedirectPolicy,
+    client: HttpClient,
+}
+
 impl ResolvedProviderRequest {
     pub fn http_transport(&self, endpoint: &str) -> Result<ReqwestTransport> {
+        let (request_url, redirect_policy) = self.client_route(endpoint);
+        let client = self.build_http_client(&request_url, redirect_policy)?;
+        Ok(ReqwestTransport::from_http_client(client))
+    }
+
+    /// Like [`Self::http_transport`], but reuses the client in `cache` when it was built from an
+    /// equal factory, request URL and redirect policy, and otherwise replaces it.
+    pub fn http_transport_with_cache(
+        &self,
+        endpoint: &str,
+        cache: &HttpClientCache,
+    ) -> Result<ReqwestTransport> {
+        let factory = &self.http_client_factory;
+        // Such a client keeps the system proxy route it resolved when it was built.
+        if factory.outbound_proxy_policy() == OutboundProxyPolicy::RespectSystemProxy
+            && !factory.network_policy().is_managed()
+            && !factory.protects_sensitive_headers()
+        {
+            return self.http_transport(endpoint);
+        }
+        let (request_url, redirect_policy) = self.client_route(endpoint);
+        let mut cached = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = cached.as_ref().filter(|hit| {
+            hit.factory == *factory
+                && hit.request_url == request_url
+                && hit.redirect_policy == redirect_policy
+        }) {
+            return Ok(ReqwestTransport::from_http_client(hit.client.clone()));
+        }
+        let client = self.build_http_client(&request_url, redirect_policy)?;
+        *cached = Some(CachedHttpClient {
+            factory: factory.clone(),
+            request_url,
+            redirect_policy,
+            client: client.clone(),
+        });
+        Ok(ReqwestTransport::from_http_client(client))
+    }
+
+    fn client_route(&self, endpoint: &str) -> (String, ClientRedirectPolicy) {
         let redirect_policy = if self
             .api_provider
             .headers
@@ -121,15 +180,21 @@ impl ResolvedProviderRequest {
         } else {
             self.redirect_policy
         };
-        let request_url = self.api_provider.url_for_path(endpoint);
-        let client = create_client_for_route(
+        (self.api_provider.url_for_path(endpoint), redirect_policy)
+    }
+
+    fn build_http_client(
+        &self,
+        request_url: &str,
+        redirect_policy: ClientRedirectPolicy,
+    ) -> Result<HttpClient> {
+        create_client_for_route(
             &self.http_client_factory,
-            &request_url,
+            request_url,
             ClientRouteClass::Api,
             redirect_policy,
         )
-        .map_err(std::io::Error::from)?;
-        Ok(ReqwestTransport::from_http_client(client))
+        .map_err(|error| std::io::Error::from(error).into())
     }
 }
 
@@ -207,3 +272,7 @@ pub async fn resolve_request(
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "request_setup_tests.rs"]
+mod tests;
